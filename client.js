@@ -448,7 +448,7 @@ window.__ModuleLoader__.load({
      * assistant-step 渲染器
      * ------------------------------------------------------------------ */
     function AssistantStep(props) {
-      const { node, groupPart, renderMessageImages, turnProcess, t } = props;
+      const { node, groupPart, renderMessageImages, renderFactorySlot, loadImage, turnProcess, t } = props;
       const sessionId = props.thinkSummarySessionId;
       const data = (node && node.data) || {};
       const blocks = Array.isArray(data.blocks) ? data.blocks : [];
@@ -499,7 +499,7 @@ window.__ModuleLoader__.load({
           continue;
         }
 
-        if (block.kind === 'image' && typeof renderMessageImages === 'function') {
+        if (block.kind === 'image') {
           const start = i;
           const group = [block];
           while (i + 1 < blocks.length && blocks[i + 1] && blocks[i + 1].kind === 'image') {
@@ -507,8 +507,14 @@ window.__ModuleLoader__.load({
             i += 1;
           }
           try {
-            out.push(h(React.Fragment, { key: start },
-              renderMessageImages({ images: group.map((item) => ({ attachment: item.attachment })), align: 'start' })));
+            const images = group.map(({ attachment }) => ({ attachment }));
+            if (typeof renderMessageImages === 'function') {
+              out.push(h(React.Fragment, { key: start }, renderMessageImages({ images, align: 'start' })));
+            } else if (typeof renderFactorySlot === 'function' && typeof loadImage === 'function') {
+              // rc.3's attachment plugin exposes the stock gallery as a shared Factory.
+              out.push(h(React.Fragment, { key: start },
+                renderFactorySlot('conversation.images.content', { images, loadImage, align: 'start' })));
+            }
           } catch { /* 图片渲染失败不影响文字 */ }
           continue;
         }
