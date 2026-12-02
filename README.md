@@ -37,15 +37,13 @@ Before:
 After:
 
 ```text
-› 思考 · 进度
+› 思考摘要
   我读完了插件的两半代码，确认摘要走的是本地端点；接下来改客户端的额度逻辑。
 ```
 
-Click the row to read the original reasoning, rendered as Markdown exactly as before.
-
-To get the Codex-like flow — a line of progress as each step settles, with no expanding —
-set `collapseTiming: next-input` for `ui-chat` in your profile's `cordis.patch.yml`. The
-latest turn then stays open until your next message.
+While a reply is running, summaries appear above the composer. After the reply, open
+**思考摘要** beneath it to see the summaries by step. Use the native reasoning row
+to read the full text or switch between the original and the official translation.
 
 ## Install
 
@@ -94,15 +92,14 @@ browser disables requests for that page without touching the profile.
 ```text
 browser                                              host process
 ┌───────────────────────────┐   POST /summarize   ┌──────────────────────────────┐
-│ shadows assistant-step    │ ──────────────────▶ │ ctx.llm.stream()             │
-│ collapsed → progress line │ ◀────────────────── │   provider/model from config │
-│ expanded  → raw reasoning │     1–2 sentences   │ content-hash cache + budget  │
+│ composer progress panel   │ ──────────────────▶ │ ctx.llm.stream()             │
+│ reply footer summaries    │ ◀────────────────── │   provider/model from config │
+│                           │     1–2 sentences   │ content-hash cache + budget  │
 └───────────────────────────┘                     └──────────────────────────────┘
 ```
 
-- The client registers `conversation.chat.node` at `priority: -1` for `assistant-step`,
-  filtering blocks exactly like the shipped renderer (`groupPart` rules, `text` /
-  `reasoning` / `image`; tool calls stay separate nodes).
+- The client uses `conversation.input.dock` and `conversation.chat.turnTail` to
+  show summaries alongside the native chat.
 - A summary is requested only when a step **settles** — never mid-stream.
 - Summaries are keyed by a SHA-1 of the (clamped) reasoning text, so identical text is
   never billed twice, and the cache survives restarts.
@@ -139,18 +136,14 @@ out no longer re-hits the endpoint.
 ## Compatibility
 
 - Harness `>=0.2.2-rc.1 <0.2.3-0`; verified on `0.2.2-rc.1` using the desktop profile (the same web client Harness serves).
-- The plugin shadows the shipped `assistant-step` renderer. A Harness release that
-  changes the node contract can break rendering; the renderer is wrapped in an error
-  boundary that falls back to plain text.
+- The native reasoning row supports `@deepseek-ai/dsh-experimental-cot-translation-bundle`.
 
 ## Limitations
 
-- **File mentions** (`@path`) inside assistant text render as plain text for now.
 - **Chinese bullets only** — the prompt asks for Chinese; other languages are not wired up.
 - **Reasoning effort cannot be disabled** on routes that only expose `low/high/max`, so
   `maxOutputTokens` must leave room for thinking. That is why the default is 2000.
 - **History is not fully backfilled** (3-hour window) to keep costs predictable.
-- Tool calls are still rendered by Harness itself; only `assistant-step` nodes are shadowed.
 
 ## Troubleshooting
 

@@ -33,14 +33,12 @@ DeepSeek 没有这个通道，想得到同样的体验，只能本地再生成�
 装之后：
 
 ```text
-› 思考 · 进度
+› 思考摘要
   我读完了插件的两半代码，确认摘要走的是本地端点；接下来改客户端的额度逻辑。
 ```
 
-点这一行展开，仍然是原来的完整思考，Markdown 渲染不变。
-
-想让进度像 Codex 那样「过一个点冒一句」、不用每次点开过程行：在 profile 的 `cordis.patch.yml`
-里给 `ui-chat` 设 `collapseTiming: next-input`，最新一轮跑完会保持展开，直到你发下一条。
+回复进行时，摘要显示在输入框上方。回复结束后，展开末尾的「思考摘要」可以按步骤查看。
+展开 DSH 原有的思考行，可以查看完整原文或切换官方译文。
 
 ## 安装
 
@@ -88,14 +86,13 @@ dsh plugin --profile <你的 profile> add @drifter-yh/dsh-think-summary
 ```text
 浏览器                                               宿主进程
 ┌───────────────────────────┐   POST /summarize   ┌──────────────────────────────┐
-│ 遮蔽 assistant-step 渲染器 │ ──────────────────▶ │ ctx.llm.stream()             │
-│ 折叠态 → 一句进度         │ ◀────────────────── │   用配置的 provider/model     │
-│ 展开态 → 原始思考         │     1–2 句进度       │ 内容指纹缓存 + 预算闸门       │
+│ 输入框上方的进度面板       │ ──────────────────▶ │ ctx.llm.stream()             │
+│ 回复末尾的逐步摘要         │ ◀────────────────── │   用配置的 provider/model     │
+│                           │     1–2 句进度       │ 内容指纹缓存 + 预算闸门       │
 └───────────────────────────┘                     └──────────────────────────────┘
 ```
 
-- 客户端以 `priority: -1` 注册 `conversation.chat.node` 的 `assistant-step`，
-  块过滤规则与出厂一致（`groupPart`、`text`/`reasoning`/`image`，工具调用仍是独立节点）。
+- 客户端通过 `conversation.input.dock` 和 `conversation.chat.turnTail` 在原生聊天界面显示摘要。
 - 只在**一步结束**时请求摘要，流式中不打断。
 - 摘要以（截断后）思考文本的 SHA-1 为键，同样的内容只计费一次，重启后仍命中缓存。
 - 任何失败（没有可用路由、超时、输出被截断、模型没给要点）都退回原来的一行摘录，
@@ -124,17 +121,14 @@ dsh plugin --profile <你的 profile> add @drifter-yh/dsh-think-summary
 ## 兼容性
 
 - Harness `>=0.2.2-rc.1 <0.2.3-0`，已在 `0.2.2-rc.1` 的 desktop profile 实测（它跑的就是同一套 Web 客户端）。
-- 插件遮蔽了出厂的 `assistant-step` 渲染器。Harness 改动节点契约可能导致渲染异常；
-  渲染器外层有错误边界，最坏退回纯文本。
+- 原生思考行支持 `@deepseek-ai/dsh-experimental-cot-translation-bundle`。
 
 ## 已知限制
 
-- 助手正文里的**文件提及**（`@路径`）暂时按纯文本显示。
 - **只出中文要点**，多语言还没接。
 - 有些路由只提供 `low/high/max` 三档、关不掉思考，所以 `maxOutputTokens` 必须留够预算，
   默认 2000 就是这么来的。
 - **历史不回填**（3 小时窗口），为了保证成本可预期。
-- 工具调用仍由 Harness 自己渲染，插件只接管 `assistant-step`。
 
 ## 排查
 

@@ -1,7 +1,7 @@
 {
   "name": "@drifter-yh/dsh-think-summary",
   "version": "0.2.0",
-  "description": "Codex-style thinking summaries for DeepSeek Harness: condense each reasoning step into 1-3 bullet points inline, keep the full chain one click away.",
+  "description": "Codex-style thinking summaries for DeepSeek Harness, during each response and in the conversation history.",
   "author": "DeepSeek Harness community contributors",
   "license": "MIT",
   "repository": {
@@ -58,9 +58,6 @@
       "immediately": true,
       "inject": [
         "@deepseek-ai/dsh-client-ui-chat"
-      ],
-      "external": [
-        "@deepseek-ai/dsh-client-ui-primitives"
       ]
     },
     "compatibility": {
