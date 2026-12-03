@@ -3,8 +3,8 @@
  *
  * 形态：官方 Client 模块（window.__ModuleLoader__.load + lazy factory）。
  *
- * 通过输入框上方和回复末尾的扩展槽显示逐步摘要。思考正文由原生 Chat 渲染，
- * 可以使用官方翻译。每段思考结束后向宿主请求摘要，按内容指纹缓存。
+ * 把摘要放在原生思考的折叠预览。每段思考结束即向宿主请求摘要，
+ * 原生展开和官方翻译继续渲染完整思考。
  */
 
 window.__ModuleLoader__.load({
@@ -13,8 +13,11 @@ window.__ModuleLoader__.load({
   factory(require) {
     const React = require('react');
     const h = React.createElement;
+    let createPortal;
+    try { ({ createPortal } = require('react-dom')); } catch { /* 旧客户端仍使用摘要槽位 */ }
 
     const ROUTE = 'dsh-think-summary';
+    const REASONING_COMPLETIONS = 'think-summary-reasoning-completions';
     const MIN_CHARS = 160;
     /** 应急开关：localStorage 里设 'dsh-think-summary.enabled' = 'false' 即可让本页不再请求摘要。 */
     const LOCAL_DISABLED = (() => {
@@ -266,6 +269,11 @@ summary.ts-head{cursor:pointer}
 .ts-meta{font-size:12px;opacity:.8}
 .ts-lines{margin:0;padding-left:1.4em;color:var(--dsw-alias-label-primary,inherit)}
 .ts-preview{opacity:.72;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.ts-inline{min-width:0;margin-inline-start:.5em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+  color:var(--dsw-alias-label-primary,inherit);font-weight:400;text-align:start}
+[data-variant=think][data-expanded] .ts-inline,button[data-turn-process][aria-expanded=true] .ts-inline{display:none}
+[data-variant=think]:not([data-expanded]):has(.ts-inline) [data-shimmer-decoration],
+[data-variant=think]:not([data-expanded]):has(.ts-inline) [data-shimmer-decoration]+span{display:none}
 `;
 
     function ensureStyles() {
@@ -282,8 +290,7 @@ summary.ts-head{cursor:pointer}
     /* ------------------------------------------------------------------ *
      * 思考行
      * ------------------------------------------------------------------ */
-    function SummaryRow(props) {
-      const { text, running, sessionId, startedAt } = props;
+    function useSummary({ text, running, sessionId, startedAt }) {
       const [state, setState] = React.useState({ status: 'idle', bullets: null });
       /** 被限速而暂停时，隔一阵自动重试；否则「暂停」会一直挂到重新挂载为止。 */
       const [attempt, setAttempt] = React.useState(0);
@@ -303,7 +310,7 @@ summary.ts-head{cursor:pointer}
           (result) => {
             if (!alive) return;
             if (result.bullets === null) setState({ status: 'paused', bullets: null, reason: result.skipped });
-            else setState({ status: 'ok', bullets: result.bullets });
+            else setState({ status: 'ok', bullets: result.bullets, text });
           },
           (error) => {
             if (!alive) return;
@@ -324,6 +331,12 @@ summary.ts-head{cursor:pointer}
         };
       }, [text, running, sessionId, startedAt, attempt]);
 
+      return state;
+    }
+
+    function SummaryRow(props) {
+      const { text, running } = props;
+      const state = useSummary(props);
       const preview = React.useMemo(
         () => (running ? latestCompletedParagraphFirstLine(text) : firstLine(text)).replaceAll('**', ''),
         [text, running],
@@ -352,6 +365,143 @@ summary.ts-head{cursor:pointer}
 
     function sameSteps(previous, next) {
       return previous.length === next.length && previous.every((node, index) => node === next[index]);
+    }
+
+    // Chat marks the last block as streaming until another block begins. The
+    // block-end event lets us start summarizing while the answer is still absent.
+    function recordCompletion(previous, { event }) {
+      if (event.type === 'llm/retry') return new Set();
+      if (event.type !== 'assistant/live-chunk') return previous;
+      const text = visibleReasoningText(event.data.chunk.block.text);
+      return text === null || previous.has(text) ? previous : new Set(previous).add(text);
+    }
+
+    const completionDefinition = {
+      kind: REASONING_COMPLETIONS,
+      target: 'chat',
+      match(event) {
+        const chunk = event.type === 'assistant/live-chunk' ? event.data.chunk : undefined;
+        if (event.type !== 'step/start' && event.type !== 'llm/retry'
+          && (chunk?.type !== 'block-end' || chunk.block.type !== 'reasoning')) return null;
+        return { id: `${event.data.turn}:${event.data.step}`, role: event.type === 'step/start' ? 'start' : 'update' };
+      },
+      start: () => new Set(),
+      update: ({ state }, match) => recordCompletion(state, match),
+      publication: ({ event }) => event.type === 'step/start' ? 'none' : 'immediate',
+      buildLocationData({ matches, state }, scope, previous) {
+        if (scope !== 'step' || matches.length === 0) return null;
+        const { turn, step } = matches[0].event.data;
+        const value = state ?? matches.reduce(recordCompletion, new Set());
+        if (previous?.value === value) return previous;
+        return { kind: 'step', turn, step, key: REASONING_COMPLETIONS, value };
+      },
+      buildViewNode: () => null,
+    };
+
+    const CONVERSATION = '[data-conversation-content]';
+
+    function inlineTargets(root) {
+      const targets = [];
+      for (const seat of root.querySelectorAll('[data-chat-flow-kind="assistant-step"][data-chat-node-key]')) {
+        if (seat.closest(CONVERSATION) !== root) continue;
+        const rows = seat.querySelectorAll('[data-variant="think"]');
+        rows.forEach((row, index) => {
+          const disclosure = row.querySelector('[data-disclosure-row][aria-expanded]');
+          if (disclosure === null) return;
+          const preview = disclosure.querySelector?.('[data-shimmer-decoration]')?.parentElement;
+          targets.push({
+            nodeKey: seat.dataset.chatNodeKey, index, count: rows.length, target: preview ?? disclosure,
+          });
+        });
+      }
+      for (const button of root.querySelectorAll('button[data-turn-process][aria-expanded]')) {
+        if (button.closest(CONVERSATION) !== root) continue;
+        targets.push({ turn: Number(button.dataset.turnProcess), target: button });
+      }
+      return targets;
+    }
+
+    function useInlineTargets(ref, sessionId) {
+      const [targets, setTargets] = React.useState([]);
+      React.useEffect(() => {
+        const root = ref.current?.closest(CONVERSATION);
+        if (root == null) return undefined;
+        const scan = () => {
+          const next = inlineTargets(root);
+          setTargets((previous) => previous.length === next.length && previous.every((entry, index) => {
+            const candidate = next[index];
+            return entry.target === candidate.target && entry.nodeKey === candidate.nodeKey
+              && entry.index === candidate.index && entry.count === candidate.count && entry.turn === candidate.turn;
+          }) ? previous : next);
+        };
+        let frame;
+        const observer = new MutationObserver(() => {
+          if (frame !== undefined) return;
+          frame = requestAnimationFrame(() => { frame = undefined; scan(); });
+        });
+        observer.observe(root, { childList: true, subtree: true, attributes: true, attributeFilter: ['data-chat-node-key'] });
+        scan();
+        return () => {
+          observer.disconnect();
+          if (frame !== undefined) cancelAnimationFrame(frame);
+        };
+      }, [ref, sessionId]);
+      return targets;
+    }
+
+    function reasoningBlocks(data) {
+      return data.blocks.flatMap((block, index) => {
+        if (block.kind !== 'reasoning') return [];
+        const text = visibleReasoningText(block.text);
+        return text?.trim() ? [{ index, text }] : [];
+      });
+    }
+
+    function inlineReasoning(target, value) {
+      if (target.turn !== undefined) {
+        for (let index = (value?.steps.length ?? 0) - 1; index >= 0; index -= 1) {
+          const data = value.steps[index].data.get('assistant-step');
+          const last = data && reasoningBlocks(data).findLast(({ text }) => text.trim().length >= MIN_CHARS);
+          if (last !== undefined && last !== null) return { text: last.text, running: false, startedAt: data.time };
+        }
+        return null;
+      }
+      if (value?.kind !== 'assistant-step') return null;
+      const { data, location } = value;
+      const blocks = reasoningBlocks(data);
+      if (blocks.length !== target.count) return null;
+      const { text, index } = blocks[target.index];
+      if (text.trim().length < MIN_CHARS) return null;
+      const completed = location?.kind === 'step' && location.step.data.get(REASONING_COMPLETIONS)?.has(text);
+      const running = data.status === 'running' && index === data.blocks.length - 1 && !completed;
+      return { text, running, startedAt: data.time };
+    }
+
+    function InlinePreview(props) {
+      const state = useSummary(props);
+      if (props.running || state.status !== 'ok' || state.text !== props.text) return null;
+      const text = state.bullets.join(' ');
+      return h('span', { className: 'ts-inline', 'data-think-summary': 'inline', title: text }, text);
+    }
+
+    function InlineDock({ sessionId, useChat }) {
+      return h(InlineConversation, { key: sessionId, sessionId, useChat });
+    }
+
+    function InlineConversation({ sessionId, useChat }) {
+      const ref = React.useRef(null);
+      const targets = useInlineTargets(ref, sessionId);
+      const values = useChat((snapshot) => targets.map((target) => target.turn === undefined
+        ? snapshot.nodes.get(target.nodeKey)
+        : snapshot.timeline.turns.get(target.turn)), sameSteps);
+      return h(React.Fragment, null,
+        h('span', { ref, hidden: true }),
+        targets.map((target, index) => {
+          const reasoning = inlineReasoning(target, values[index]);
+          if (reasoning === null) return null;
+          const key = target.turn === undefined ? `${target.nodeKey}:${target.index}` : `turn:${target.turn}`;
+          return createPortal(h(InlinePreview, { ...reasoning, sessionId }), target.target, `${sessionId}:${key}`);
+        }));
     }
 
     function SummaryPanel({ steps, sessionId, history }) {
@@ -397,7 +547,7 @@ summary.ts-head{cursor:pointer}
      * 插件注册
      * ------------------------------------------------------------------ */
     return {
-      inject: ['slots'],
+      inject: ['slots', 'uiConversation'],
 
       apply(ctx) {
         if (typeof ctx.slots?.inject !== 'function' || typeof ctx.slots?.register !== 'function') {
@@ -407,9 +557,13 @@ summary.ts-head{cursor:pointer}
         if (LOCAL_DISABLED) return;
         ensureStyles();
 
+        const inline = typeof createPortal === 'function' && typeof MutationObserver === 'function'
+          && typeof ctx.uiConversation?.events?.register === 'function';
+        if (inline) ctx.uiConversation.events.register(completionDefinition);
         ctx.slots.inject('conversation.input.dock', () => ctx.slots.register({
           name: 'conversation.input.dock', id: 'think-summary', order: 10,
-        }, ProgressDock));
+        }, inline ? InlineDock : ProgressDock));
+        if (inline) return;
         ctx.slots.inject('conversation.chat.turnTail', () => ctx.slots.register({
           name: 'conversation.chat.turnTail', id: 'think-summary', order: 10,
         }, TurnTail));

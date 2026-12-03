@@ -1,7 +1,7 @@
 {
   "name": "@drifter-yh/dsh-think-summary",
   "version": "0.2.0",
-  "description": "Codex-style thinking summaries for DeepSeek Harness, during each response and in the conversation history.",
+  "description": "Codex-style summaries in collapsed thinking rows in DeepSeek Harness.",
   "author": "DeepSeek Harness community contributors",
   "license": "MIT",
   "repository": {

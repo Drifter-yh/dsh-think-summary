@@ -9,26 +9,46 @@ const TAIL = 'conversation.chat.turnTail';
 const finished = 'Compare the options and verify the chosen result. '.repeat(5);
 const streaming = 'Reasoning still being written. '.repeat(8);
 
-function loadClient(fetch) {
+function loadClient(fetch, inlineRoot) {
   let definition;
   const slots = new Map();
+  const definitions = [];
   const states = [];
+  const portals = [];
   let effects;
+  let targets;
   const react = {
     createElement: (type, props, ...children) => ({ type, props, children }),
+    Fragment: 'test-fragment',
     useMemo: (select) => select(),
-    useState: (initial) => [initial, (value) => states.push(value)],
+    useRef: () => ({ current: { closest: () => inlineRoot } }),
+    useState: (initial) => Array.isArray(initial)
+      ? [targets ?? initial, (value) => { targets = typeof value === 'function' ? value(targets ?? initial) : value; }]
+      : [initial, (value) => states.push(value)],
     useEffect: (effect) => effects.push(effect),
+  };
+  const reactDom = inlineRoot === undefined ? {} : {
+    createPortal: (element, target) => {
+      portals.push(target);
+      return element;
+    },
   };
   vm.runInNewContext(source, {
     window: { __ModuleLoader__: { load: (module) => { definition = module; } } },
     document: { baseURI: 'http://127.0.0.1/', querySelector: () => ({}) },
     URL, AbortController, setTimeout, clearTimeout, console, fetch,
+    MutationObserver: class {
+      observe() {}
+      disconnect() {}
+    },
   });
-  definition.factory((name) => name === 'react' ? react : {}).apply({ slots: {
-    inject: (_name, register) => register(),
-    register: ({ name }, component) => slots.set(name, component),
-  } });
+  definition.factory((name) => name === 'react' ? react : reactDom).apply({
+    slots: {
+      inject: (_name, register) => register(),
+      register: ({ name }, component) => slots.set(name, component),
+    },
+    uiConversation: { events: { register: (definition) => definitions.push(definition) } },
+  });
 
   function mount(name, props) {
     assert.ok(slots.has(name), `missing ${name} contribution`);
@@ -43,7 +63,7 @@ function loadClient(fetch) {
     const disposers = effects.map((effect) => effect());
     return { view, dispose: () => disposers.forEach((dispose) => dispose?.()) };
   }
-  return { slots, states, mount };
+  return { slots, states, portals, definitions, mount };
 }
 
 function assistant(step, text, status) {
@@ -70,6 +90,60 @@ function slotProps({ turn = 2, running = false, steps = [] } = {}) {
 
 test('adds summary surfaces without replacing the native assistant or translation renderer', () => {
   assert.deepEqual([...loadClient().slots.keys()].sort(), [TAIL, DOCK].sort());
+});
+
+test('a completed reasoning block is summarized in the unopened native row before any answer text', async () => {
+  const requests = [];
+  const step = assistant(1, finished, 'running');
+  const control = {};
+  const root = { querySelectorAll: (selector) => selector.includes('assistant-step') ? [seat] : [] };
+  const seat = {
+    closest: () => root,
+    dataset: { chatNodeKey: step.key },
+    querySelectorAll: () => [{ querySelector: () => control }],
+  };
+  const client = loadClient(async (url, options) => {
+    requests.push({ path: new URL(url).pathname, body: JSON.parse(options.body) });
+    return { ok: true, json: async () => ({ bullets: ['已验证结果。'] }) };
+  }, root);
+  assert.deepEqual([...client.slots.keys()], [DOCK]);
+  assert.equal(client.definitions.length, 1);
+  const definition = client.definitions[0];
+  const event = { type: 'assistant/live-chunk', data: {
+    turn: 2, step: 1, chunk: { type: 'block-end', index: 0, block: { type: 'reasoning', text: finished } },
+  } };
+  const match = definition.match(event);
+  assert.ok(match);
+  assert.equal(definition.match({ ...event, data: { ...event.data, chunk: { type: 'reasoning-delta', text: finished } } }), null);
+  const start = { type: 'step/start', data: { turn: 2, step: 1 } };
+  const replay = [{ ...definition.match(start), event: start }, { ...match, event }];
+  const state = definition.update({ state: definition.start({}, replay[0]) }, replay[1]);
+  const locationData = definition.buildLocationData({ matches: replay, state }, 'step');
+  assert.equal(locationData.turn, 2);
+  assert.equal(locationData.step, 1);
+  assert.ok(locationData.value.has(finished));
+  const retry = { type: 'llm/retry', data: start.data };
+  assert.equal(definition.update({ state }, { ...definition.match(retry), event: retry }).size, 0);
+  let completed;
+  step.location = { kind: 'step', step: { data: { get: (name) => name === locationData.key ? completed : undefined } } };
+
+  const props = slotProps({ running: true, steps: [step] });
+  const observe = client.mount(DOCK, props);
+  const pending = client.mount(DOCK, props);
+  await new Promise(setImmediate);
+  assert.deepEqual(requests, []);
+  pending.dispose();
+  completed = locationData.value;
+  const inline = client.mount(DOCK, props);
+  await new Promise(setImmediate);
+  assert.ok(client.portals.includes(control));
+  assert.deepEqual(requests, [{
+    path: '/dsh-think-summary/summarize',
+    body: { text: finished, sessionId: 'test-session' },
+  }]);
+  assert.ok(client.states.some((value) => value.status === 'ok' && value.bullets[0] === '已验证结果。'));
+  inline.dispose();
+  observe.dispose();
 });
 
 test('the progress panel and the turn footer share a started request across unmount', async () => {

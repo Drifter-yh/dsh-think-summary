@@ -41,9 +41,9 @@ After:
   我读完了插件的两半代码，确认摘要走的是本地端点；接下来改客户端的额度逻辑。
 ```
 
-While a reply is running, summaries appear above the composer. After the reply, open
-**思考摘要** beneath it to see the summaries by step. Use the native reasoning row
-to read the full text or switch between the original and the official translation.
+The collapsed native **Think** row shows a summary as soon as its reasoning block
+finishes. Open the row to read the full text or switch between the original and
+the official translation.
 
 ## Install
 
@@ -92,14 +92,14 @@ browser disables requests for that page without touching the profile.
 ```text
 browser                                              host process
 ┌───────────────────────────┐   POST /summarize   ┌──────────────────────────────┐
-│ composer progress panel   │ ──────────────────▶ │ ctx.llm.stream()             │
-│ reply footer summaries    │ ◀────────────────── │   provider/model from config │
+│ collapsed Think preview   │ ──────────────────▶ │ ctx.llm.stream()             │
+│ reasoning block completion│ ◀────────────────── │   provider/model from config │
 │                           │     1–2 sentences   │ content-hash cache + budget  │
 └───────────────────────────┘                     └──────────────────────────────┘
 ```
 
-- The client uses `conversation.input.dock` and `conversation.chat.turnTail` to
-  show summaries alongside the native chat.
+- The client anchors summaries to the native collapsed reasoning previews.
+  Clients without portal support use the composer and reply footer slots.
 - A summary is requested only when a step **settles** — never mid-stream.
 - Summaries are keyed by a SHA-1 of the (clamped) reasoning text, so identical text is
   never billed twice, and the cache survives restarts.
