@@ -3,18 +3,8 @@
  *
  * 形态：官方 Client 模块（window.__ModuleLoader__.load + lazy factory）。
  *
- * 做两件事：
- *   1. 遮蔽 `conversation.chat.node` 的 `assistant-step` 渲染器（priority -1），
- *      只重写「思考」这一行：折叠态显示模型生成的要点，展开仍看原文。
- *   2. 每步结束时把该步思考文本 POST 给宿主端点做摘要，本地按内容指纹缓存。
- *
- * 渲染口径与出厂 AssistantMarkdown 对齐：
- *   - groupPart === 'reasoning' 只渲染 reasoning 块；
- *   - groupPart === 'response' 跳过 reasoning 块；
- *   - text → MarkdownText，image → renderMessageImages，tool-call 由独立节点渲染。
- *
- * 渲染器骨架参考了 MIT 许可的 dsh-thinking-panel（Fo-Rimuru）在 DSH 0.2.2-rc.1
- * 上的实测结论（owner props / hookContext / priority 竞争规则），已按本插件需要重写。
+ * 把摘要放在原生思考的折叠预览。每段思考结束即向宿主请求摘要，
+ * 原生展开和官方翻译继续渲染完整思考。
  */
 
 window.__ModuleLoader__.load({
@@ -23,12 +13,11 @@ window.__ModuleLoader__.load({
   factory(require) {
     const React = require('react');
     const h = React.createElement;
-
-    let primitives = null;
-    try { primitives = require('@deepseek-ai/dsh-client-ui-primitives'); } catch { /* 降级为纯文本 */ }
-    const MarkdownText = primitives && primitives.MarkdownText ? primitives.MarkdownText : null;
+    let createPortal;
+    try { ({ createPortal } = require('react-dom')); } catch { /* 旧客户端仍使用摘要槽位 */ }
 
     const ROUTE = 'dsh-think-summary';
+    const REASONING_COMPLETIONS = 'think-summary-reasoning-completions';
     const MIN_CHARS = 160;
     /** 应急开关：localStorage 里设 'dsh-think-summary.enabled' = 'false' 即可让本页不再请求摘要。 */
     const LOCAL_DISABLED = (() => {
@@ -124,22 +113,6 @@ window.__ModuleLoader__.load({
       return `${text.length.toString(36)}-${hash.toString(36)}`;
     }
 
-    function markdownLabels(t) {
-      const tr = typeof t === 'function' ? t : (key) => key;
-      return {
-        code: {
-          copyLabel: tr('copy'),
-          copiedLabel: tr('copied'),
-          toolbarLabels: {
-            codeLabel: tr('codeBlock.title'),
-            wrapLabel: tr('codeBlock.wrap'),
-            unwrapLabel: tr('codeBlock.unwrap'),
-          },
-        },
-        footnotes: tr('markdown.footnotes'),
-      };
-    }
-
     /* ------------------------------------------------------------------ *
      * 摘要获取（本地缓存 + 并发去重 + 滑动窗口限速）
      * ------------------------------------------------------------------ */
@@ -187,14 +160,14 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * 关注者离开时递减引用；最后一个关注者离开才真正取消在途请求。
-     * 同一个指纹可能被多行/多次挂载共享，单独一行卸载不该掐断别人的请求。
+     * 取消无人等待的排队项。已经发出的请求继续完成，以便输入区和回复末尾
+     * 交接时复用同一次请求及其缓存。
      */
     function watchAbort(entry, signal) {
       if (signal === undefined || signal === null || typeof signal.addEventListener !== 'function') return () => {};
       const onAbort = () => {
         entry.refs -= 1;
-        if (entry.refs <= 0 && !entry.controller.signal.aborted) entry.controller.abort();
+        if (entry.refs <= 0 && !entry.started) entry.controller.abort();
       };
       if (signal.aborted) { onAbort(); return () => {}; }
       signal.addEventListener('abort', onAbort, { once: true });
@@ -204,10 +177,11 @@ window.__ModuleLoader__.load({
     /** 建一次在途请求；同一个指纹的所有调用方共享它。 */
     function createEntry(key, text, sessionId) {
       const controller = new AbortController();
-      const entry = { refs: 0, controller, promise: null };
+      const entry = { refs: 0, started: false, controller, promise: null };
       const url = new URL(`${ROUTE}/summarize`, document.baseURI).href;
       entry.promise = schedule(() => {
         if (controller.signal.aborted) return Promise.reject(abortError());
+        entry.started = true;
         return fetch(url, {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
@@ -244,8 +218,9 @@ window.__ModuleLoader__.load({
               if (consecutiveFailures >= 5) circuitOpenUntil = Date.now() + 60 * 1000;
             }
             throw error;
-          })
-          .finally(() => { SUMMARY_PENDING.delete(key); });
+          });
+      }).finally(() => {
+        if (SUMMARY_PENDING.get(key) === entry) SUMMARY_PENDING.delete(key);
       });
       return entry;
     }
@@ -268,7 +243,7 @@ window.__ModuleLoader__.load({
       if (Date.now() < circuitOpenUntil) return Promise.reject(new Error('circuit-open'));
 
       let entry = SUMMARY_PENDING.get(key);
-      if (entry === undefined) {
+      if (entry === undefined || entry.controller.signal.aborted) {
         if (!takeRateSlot()) return Promise.reject(new Error('rate-limited'));
         entry = createEntry(key, text, sessionId);
         SUMMARY_PENDING.set(key, entry);
@@ -285,24 +260,22 @@ window.__ModuleLoader__.load({
      * 样式
      * ------------------------------------------------------------------ */
     const CSS = `
-.ts-root{display:flex;flex-direction:column;gap:2px;margin:2px 0}
-.ts-head{display:flex;align-items:center;gap:8px;width:100%;box-sizing:border-box;padding:4px 6px;
-  border:0;border-radius:8px;background:transparent;cursor:pointer;text-align:left;
+.ts-root{margin:4px 0;padding:4px 8px;border-left:2px solid var(--dsw-alias-border-secondary,#8886);
   color:var(--dsw-alias-label-secondary,#8b8f96);font-size:13px;line-height:20px}
-.ts-head:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(127,127,127,.08))}
-.ts-head:focus-visible{outline:2px solid var(--dsw-alias-border-accent,#4d6bfe);outline-offset:1px}
-.ts-chevron{flex:0 0 auto;width:12px;text-align:center;opacity:.75;font-size:10px}
-.ts-title{flex:0 0 auto;font-weight:500}
-.ts-meta{flex:0 0 auto;font-size:12px;opacity:.7}
-.ts-body{padding:2px 6px 6px 26px;font-size:13px;line-height:21px;
-  color:var(--dsw-alias-label-primary,#d6d6d6)}
-.ts-lines{display:flex;flex-direction:column;gap:2px}
-.ts-line{display:block}
+.ts-head{font-weight:500}
+summary.ts-head{cursor:pointer}
+.ts-progress{max-height:12rem;overflow:auto}
+.ts-step{margin:4px 0}
+.ts-meta{font-size:12px;opacity:.8}
+.ts-lines{margin:0;padding-left:1.4em;color:var(--dsw-alias-label-primary,inherit)}
 .ts-preview{opacity:.72;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
-.ts-pending{opacity:.6;font-style:italic}
-.ts-error{opacity:.5;font-size:12px}
-.ts-raw{max-height:360px;overflow:auto;overscroll-behavior:contain}
-.ts-hidden{display:none}
+.ts-inline{min-width:0;margin-inline-start:.5em;overflow:hidden;pointer-events:none;
+  color:var(--dsw-alias-label-primary,inherit);font-weight:400;text-align:start}
+.ts-inline-text{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ts-inline[data-marquee] .ts-inline-text{overflow:visible;text-overflow:clip}
+[data-variant=think][data-expanded] .ts-inline,button[data-turn-process][aria-expanded=true] .ts-inline{display:none}
+[data-variant=think]:not([data-expanded]):has(.ts-inline) [data-shimmer-decoration],
+[data-variant=think]:not([data-expanded]):has(.ts-inline) [data-shimmer-decoration]+span{display:none}
 `;
 
     function ensureStyles() {
@@ -319,18 +292,7 @@ window.__ModuleLoader__.load({
     /* ------------------------------------------------------------------ *
      * 思考行
      * ------------------------------------------------------------------ */
-    function RawReasoning(props) {
-      const { text, running, t } = props;
-      const labels = React.useMemo(() => {
-        try { return markdownLabels(t); } catch { return undefined; }
-      }, [t]);
-      if (MarkdownText === null) return h('pre', { className: 'ts-raw' }, text);
-      return h(MarkdownText, { text, streaming: running, variant: 'compact', labels });
-    }
-
-    function SummaryRow(props) {
-      const { text, running, sessionId, startedAt, t } = props;
-      const [expanded, setExpanded] = React.useState(false);
+    function useSummary({ text, running, sessionId, startedAt }) {
       const [state, setState] = React.useState({ status: 'idle', bullets: null });
       /** 被限速而暂停时，隔一阵自动重试；否则「暂停」会一直挂到重新挂载为止。 */
       const [attempt, setAttempt] = React.useState(0);
@@ -350,7 +312,7 @@ window.__ModuleLoader__.load({
           (result) => {
             if (!alive) return;
             if (result.bullets === null) setState({ status: 'paused', bullets: null, reason: result.skipped });
-            else setState({ status: 'ok', bullets: result.bullets });
+            else setState({ status: 'ok', bullets: result.bullets, text });
           },
           (error) => {
             if (!alive) return;
@@ -371,228 +333,284 @@ window.__ModuleLoader__.load({
         };
       }, [text, running, sessionId, startedAt, attempt]);
 
+      return state;
+    }
+
+    function SummaryRow(props) {
+      const { text, running } = props;
+      const state = useSummary(props);
       const preview = React.useMemo(
         () => (running ? latestCompletedParagraphFirstLine(text) : firstLine(text)).replaceAll('**', ''),
         [text, running],
       );
 
-      const toggle = React.useCallback(() => setExpanded((value) => !value), []);
-
-      const meta = running ? '进行中'
-        : state.status === 'ok' ? '进度'
+      const status = running ? '思考中'
         : state.status === 'loading' ? '整理中'
         : state.status === 'paused' ? '摘要已暂停'
-        : '';
+        : state.status === 'error' ? '摘要暂不可用'
+        : null;
+      const hint = state.status === 'paused' ? PAUSED_HINTS[state.reason] : undefined;
 
-      // 暂停时把原因挂在标题上，别让人对着「怎么没要点」猜。
-      const hint = state.status === 'paused'
-        ? (PAUSED_HINTS[state.reason] ?? '摘要暂时不可用，稍后自动恢复')
-        : '';
-
-      const body = expanded
-        ? h('div', { className: 'ts-raw' }, h(RawReasoning, { text, running, t }))
-        : state.status === 'ok'
-          ? h('div', { className: 'ts-lines' }, state.bullets.map((line, index) => h('div', { key: index, className: 'ts-line' }, line)))
-          : state.status === 'loading'
-            ? h('div', { className: 'ts-pending' }, preview === '' ? '正在整理这一步的进度…' : preview)
-            : h('div', { className: 'ts-preview' }, preview);
-
-      return h('div', { className: 'ts-root', 'data-think-summary': '' },
-        h('button', {
-          type: 'button',
-          className: 'ts-head',
-          'aria-expanded': expanded,
-          title: hint === '' ? undefined : hint,
-          onClick: toggle,
-        },
-        h('span', { className: 'ts-chevron', 'aria-hidden': true }, expanded ? '▾' : '▸'),
-        h('span', { className: 'ts-title' }, '思考'),
-        meta === '' ? null : h('span', { className: 'ts-meta' }, meta),
-        ),
-        h('div', { className: 'ts-body' }, body));
+      return h('div', null,
+        status === null ? null : h('div', { className: 'ts-meta', title: hint, role: 'status' }, status),
+        !running && state.status === 'ok'
+          ? h('ul', { className: 'ts-lines' }, state.bullets.map((line, index) => h('li', { key: index }, line)))
+          : preview === '' ? null : h('div', { className: 'ts-preview' }, preview));
     }
 
-    /* ------------------------------------------------------------------ *
-     * 可搜索隐藏（复刻出厂 ProcessReasoning 语义）
-     * ------------------------------------------------------------------ */
-    function useSearchableHidden(hidden, reveal) {
-      const ref = React.useRef(null);
-      const revealRef = React.useRef(reveal);
-      revealRef.current = reveal;
-      React.useLayoutEffect(() => {
-        const element = ref.current;
-        if (element === null || typeof element.setAttribute !== 'function') return undefined;
-        if (hidden) element.setAttribute('hidden', 'until-found');
-        else element.removeAttribute('hidden');
-        return undefined;
-      }, [hidden]);
-      React.useEffect(() => {
-        const element = ref.current;
-        if (element === null || typeof element.addEventListener !== 'function') return undefined;
-        const onBeforeMatch = () => {
-          if (typeof revealRef.current === 'function') revealRef.current();
-        };
-        element.addEventListener('beforematch', onBeforeMatch);
-        return () => { element.removeEventListener('beforematch', onBeforeMatch); };
-      }, []);
-      return ref;
+    function stepsForTurn(snapshot, turn) {
+      if (turn === undefined) return [];
+      return snapshot.locations.getTurn(turn)
+        .map((key) => snapshot.nodes.get(key))
+        .filter((node) => node?.kind === 'assistant-step');
     }
 
-    function ProcessReasoning(props) {
-      const { hidden, reveal, children } = props;
-      const ref = useSearchableHidden(hidden, reveal);
-      return h('div', { ref, 'data-turn-process-inline': hidden || undefined }, children);
+    function sameSteps(previous, next) {
+      return previous.length === next.length && previous.every((node, index) => node === next[index]);
     }
 
-    /* ------------------------------------------------------------------ *
-     * assistant-step 渲染器
-     * ------------------------------------------------------------------ */
-    function AssistantStep(props) {
-      const { node, groupPart, renderMessageImages, turnProcess, t } = props;
-      const sessionId = props.thinkSummarySessionId;
-      const data = (node && node.data) || {};
-      const blocks = Array.isArray(data.blocks) ? data.blocks : [];
-      const running = data.status === 'running';
-
-      const reasoningHidden = turnProcess !== undefined && turnProcess !== null && turnProcess.foldable === true
-        && turnProcess.spec !== undefined && turnProcess.spec !== null
-        && turnProcess.spec.answerStep === data.step
-        && turnProcess.spec.inlineReasoning === true
-        && !turnProcess.open;
-      const reveal = React.useCallback(() => {
-        if (turnProcess && typeof turnProcess.setOpen === 'function') turnProcess.setOpen(true);
-      }, [turnProcess]);
-
-      const labels = React.useMemo(() => {
-        try { return markdownLabels(t); } catch { return undefined; }
-      }, [t]);
-
-      const out = [];
-      for (let i = 0; i < blocks.length; i += 1) {
-        const block = blocks[i];
-        if (block === undefined || block === null) continue;
-        if (groupPart === 'reasoning' && block.kind !== 'reasoning') continue;
-        if (groupPart === 'response' && block.kind === 'reasoning') continue;
-
-        if (block.kind === 'text') {
-          out.push(MarkdownText !== null
-            ? h(MarkdownText, { key: i, text: block.text, streaming: running, labels })
-            : h('div', { key: i, style: { whiteSpace: 'pre-wrap' } }, block.text));
-          continue;
-        }
-
-        if (block.kind === 'reasoning') {
-          const text = visibleReasoningText(block.text);
-          if (text === null) continue;
-          const isTail = !blocks.slice(i + 1).some((next) => next && (
-            next.kind === 'text'
-            || (next.kind === 'reasoning' && visibleReasoningText(next.text) !== null)
-          ));
-          out.push(h(ProcessReasoning, { key: i, hidden: reasoningHidden, reveal },
-            h(SummaryRow, {
-              text,
-              running: running && isTail,
-              sessionId,
-              startedAt: typeof data.time === 'number' ? data.time : null,
-              t,
-            })));
-          continue;
-        }
-
-        if (block.kind === 'image' && typeof renderMessageImages === 'function') {
-          const start = i;
-          const group = [block];
-          while (i + 1 < blocks.length && blocks[i + 1] && blocks[i + 1].kind === 'image') {
-            group.push(blocks[i + 1]);
-            i += 1;
-          }
-          try {
-            out.push(h(React.Fragment, { key: start },
-              renderMessageImages({ images: group.map((item) => ({ attachment: item.attachment })), align: 'start' })));
-          } catch { /* 图片渲染失败不影响文字 */ }
-          continue;
-        }
-
-        if (block.kind === 'tool-call') continue; // 工具调用由独立节点渲染
-        // 未知块：宁可少渲染，也不让整条消息崩掉。
-      }
-
-      if (out.length === 0) return null;
-      return h(React.Fragment, null, out);
+    // Chat marks the last block as streaming until another block begins. The
+    // block-end event lets us start summarizing while the answer is still absent.
+    function recordCompletion(previous, { event }) {
+      if (event.type === 'llm/retry') return new Set();
+      if (event.type !== 'assistant/live-chunk') return previous;
+      const text = visibleReasoningText(event.data.chunk.block.text);
+      return text === null || previous.has(text) ? previous : new Set(previous).add(text);
     }
 
-    /* ------------------------------------------------------------------ *
-     * 兜底：渲染器出错时退化为纯文本，绝不让整条消息白屏
-     * ------------------------------------------------------------------ */
-    function plainText(blocks, groupPart) {
-      const list = Array.isArray(blocks) ? blocks : [];
-      const out = [];
-      for (let i = 0; i < list.length; i += 1) {
-        const block = list[i];
-        if (!block) continue;
-        if (groupPart === 'reasoning' && block.kind !== 'reasoning') continue;
-        if (groupPart === 'response' && block.kind === 'reasoning') continue;
-        if (block.kind === 'text') out.push(h('div', { key: i, style: { whiteSpace: 'pre-wrap' } }, block.text));
-        else if (block.kind === 'reasoning') out.push(h('div', { key: i, style: { whiteSpace: 'pre-wrap', opacity: 0.8 } }, block.text));
-      }
-      return out.length === 0 ? null : h('div', null, out);
-    }
-
-    const BoundaryBase = React.Component || React.PureComponent;
-
-    /** 基类存在时才定义边界类（类声明本身会在 extends undefined 时抛错）。 */
-    const StepBoundary = BoundaryBase === undefined ? undefined : class StepBoundary extends BoundaryBase {
-      constructor(props) {
-        super(props);
-        this.state = { failed: false };
-      }
-
-      static getDerivedStateFromError() {
-        return { failed: true };
-      }
-
-      componentDidCatch(error) {
-        try {
-          console.warn('[@drifter-yh/dsh-think-summary] assistant-step 渲染失败，已降级为纯文本：', error);
-        } catch { /* ignore */ }
-      }
-
-      render() {
-        if (this.state.failed) return this.props.fallback === undefined ? null : this.props.fallback;
-        return this.props.children;
-      }
+    const completionDefinition = {
+      kind: REASONING_COMPLETIONS,
+      target: 'chat',
+      match(event) {
+        const chunk = event.type === 'assistant/live-chunk' ? event.data.chunk : undefined;
+        if (event.type !== 'step/start' && event.type !== 'llm/retry'
+          && (chunk?.type !== 'block-end' || chunk.block.type !== 'reasoning')) return null;
+        return { id: `${event.data.turn}:${event.data.step}`, role: event.type === 'step/start' ? 'start' : 'update' };
+      },
+      start: () => new Set(),
+      update: ({ state }, match) => recordCompletion(state, match),
+      publication: ({ event }) => event.type === 'step/start' ? 'none' : 'immediate',
+      buildLocationData({ matches, state }, scope, previous) {
+        if (scope !== 'step' || matches.length === 0) return null;
+        const { turn, step } = matches[0].event.data;
+        const value = state ?? matches.reduce(recordCompletion, new Set());
+        if (previous?.value === value) return previous;
+        return { kind: 'step', turn, step, key: REASONING_COMPLETIONS, value };
+      },
+      buildViewNode: () => null,
     };
+
+    const CONVERSATION = '[data-conversation-content]';
+
+    function inlineTargets(root) {
+      const targets = [];
+      for (const seat of root.querySelectorAll('[data-chat-flow-kind="assistant-step"][data-chat-node-key]')) {
+        if (seat.closest(CONVERSATION) !== root) continue;
+        const rows = seat.querySelectorAll('[data-variant="think"]');
+        rows.forEach((row, index) => {
+          const disclosure = row.querySelector('[data-disclosure-row][aria-expanded]');
+          if (disclosure === null) return;
+          const preview = disclosure.querySelector?.('[data-shimmer-decoration]')?.parentElement;
+          targets.push({
+            nodeKey: seat.dataset.chatNodeKey, index, count: rows.length, target: preview ?? disclosure,
+          });
+        });
+      }
+      for (const button of root.querySelectorAll('button[data-turn-process][aria-expanded]')) {
+        if (button.closest(CONVERSATION) !== root) continue;
+        targets.push({ turn: Number(button.dataset.turnProcess), target: button });
+      }
+      return targets;
+    }
+
+    function useInlineTargets(ref, sessionId) {
+      const [targets, setTargets] = React.useState([]);
+      React.useEffect(() => {
+        const root = ref.current?.closest(CONVERSATION);
+        if (root == null) return undefined;
+        const scan = () => {
+          const next = inlineTargets(root);
+          setTargets((previous) => previous.length === next.length && previous.every((entry, index) => {
+            const candidate = next[index];
+            return entry.target === candidate.target && entry.nodeKey === candidate.nodeKey
+              && entry.index === candidate.index && entry.count === candidate.count && entry.turn === candidate.turn;
+          }) ? previous : next);
+        };
+        let frame;
+        const observer = new MutationObserver(() => {
+          if (frame !== undefined) return;
+          frame = requestAnimationFrame(() => { frame = undefined; scan(); });
+        });
+        observer.observe(root, { childList: true, subtree: true, attributes: true, attributeFilter: ['data-chat-node-key'] });
+        scan();
+        return () => {
+          observer.disconnect();
+          if (frame !== undefined) cancelAnimationFrame(frame);
+        };
+      }, [ref, sessionId]);
+      return targets;
+    }
+
+    function reasoningBlocks(data) {
+      return data.blocks.flatMap((block, index) => {
+        if (block.kind !== 'reasoning') return [];
+        const text = visibleReasoningText(block.text);
+        return text?.trim() ? [{ index, text }] : [];
+      });
+    }
+
+    function inlineReasoning(target, value) {
+      if (target.turn !== undefined) {
+        for (let index = (value?.steps.length ?? 0) - 1; index >= 0; index -= 1) {
+          const data = value.steps[index].data.get('assistant-step');
+          const last = data && reasoningBlocks(data).findLast(({ text }) => text.trim().length >= MIN_CHARS);
+          if (last !== undefined && last !== null) return { text: last.text, running: false, startedAt: data.time };
+        }
+        return null;
+      }
+      if (value?.kind !== 'assistant-step') return null;
+      const { data, location } = value;
+      const blocks = reasoningBlocks(data);
+      if (blocks.length !== target.count) return null;
+      const { text, index } = blocks[target.index];
+      if (text.trim().length < MIN_CHARS) return null;
+      const completed = location?.kind === 'step' && location.step.data.get(REASONING_COMPLETIONS)?.has(text);
+      const running = data.status === 'running' && index === data.blocks.length - 1 && !completed;
+      return { text, running, startedAt: data.time };
+    }
+
+    function InlineMarquee({ text }) {
+      const ref = React.useRef(null);
+      React.useEffect(() => {
+        const viewport = ref.current;
+        // Keep the native disclosure as the pointer and click target of the portaled text.
+        const control = viewport?.closest('[data-disclosure-row][aria-expanded],button[data-turn-process][aria-expanded]');
+        const label = viewport?.firstElementChild;
+        if (control == null || typeof label?.animate !== 'function') return undefined;
+
+        const listeners = new AbortController();
+        let timer;
+        let animation;
+        const reset = () => {
+          clearTimeout(timer);
+          animation?.cancel();
+          animation = undefined;
+          delete viewport.dataset.marquee;
+        };
+        const start = (event) => {
+          if (event.pointerType === 'touch') return;
+          timer = setTimeout(() => {
+            const width = viewport.clientWidth;
+            const distance = label.scrollWidth - width;
+            if (width === 0 || distance <= 0) return;
+            viewport.dataset.marquee = '';
+            animation = label.animate(
+              [{ transform: 'translateX(0)' }, { transform: `translateX(-${distance}px)` }],
+              { duration: distance * 1000 / 48, fill: 'forwards' },
+            );
+          }, 300);
+        };
+        control.addEventListener('pointerenter', start, { signal: listeners.signal });
+        control.addEventListener('pointerleave', reset, { signal: listeners.signal });
+        control.addEventListener('click', reset, { signal: listeners.signal, capture: true });
+        return () => {
+          listeners.abort();
+          reset();
+        };
+      }, [text]);
+      return h('span', { ref, className: 'ts-inline', 'data-think-summary': 'inline' },
+        h('span', { className: 'ts-inline-text' }, text));
+    }
+
+    function InlinePreview(props) {
+      const state = useSummary(props);
+      if (props.running || state.status !== 'ok' || state.text !== props.text) return null;
+      return h(InlineMarquee, { text: state.bullets.join(' ') });
+    }
+
+    function InlineDock({ sessionId, useChat }) {
+      return h(InlineConversation, { key: sessionId, sessionId, useChat });
+    }
+
+    function InlineConversation({ sessionId, useChat }) {
+      const ref = React.useRef(null);
+      const targets = useInlineTargets(ref, sessionId);
+      const values = useChat((snapshot) => targets.map((target) => target.turn === undefined
+        ? snapshot.nodes.get(target.nodeKey)
+        : snapshot.timeline.turns.get(target.turn)), sameSteps);
+      return h(React.Fragment, null,
+        h('span', { ref, hidden: true }),
+        targets.map((target, index) => {
+          const reasoning = inlineReasoning(target, values[index]);
+          if (reasoning === null) return null;
+          const key = target.turn === undefined ? `${target.nodeKey}:${target.index}` : `turn:${target.turn}`;
+          return createPortal(h(InlinePreview, { ...reasoning, sessionId }), target.target, `${sessionId}:${key}`);
+        }));
+    }
+
+    function SummaryPanel({ steps, sessionId, history }) {
+      const groups = steps.map(({ key, data }) => {
+        const { blocks, step, status, time } = data;
+        const tail = status === 'running'
+          ? blocks.findLastIndex((block) => block.kind === 'text'
+            || (block.kind === 'reasoning' && visibleReasoningText(block.text) !== null))
+          : -1;
+        const rows = blocks.flatMap((block, index) => {
+          if (block.kind !== 'reasoning') return [];
+          const text = visibleReasoningText(block.text);
+          const running = index === tail;
+          if (!text?.trim() || (!running && text.trim().length < MIN_CHARS)) return [];
+          return h(SummaryRow, { key: index, text, running, sessionId, startedAt: time });
+        });
+        if (rows.length === 0) return null;
+        return h('div', { key: `${sessionId}:${key}`, className: 'ts-step' },
+          h('div', { className: 'ts-meta' }, `步骤 ${step}`), rows);
+      }).filter(Boolean);
+      if (groups.length === 0) return null;
+
+      return h(history ? 'details' : 'section', {
+        className: history ? 'ts-root' : 'ts-root ts-progress',
+        'data-think-summary': history ? 'history' : 'progress',
+      }, h(history ? 'summary' : 'div', { className: 'ts-head' }, '思考摘要'), groups);
+    }
+
+    function ProgressDock({ session, useChat, sessionId }) {
+      const steps = useChat((snapshot) => {
+        const turn = snapshot.timeline.turnOrder.at(-1);
+        return session.running ? stepsForTurn(snapshot, turn) : [];
+      }, sameSteps);
+      return h(SummaryPanel, { steps, sessionId, history: false });
+    }
+
+    function TurnTail({ turn, useChat, sessionId }) {
+      const steps = useChat((snapshot) => stepsForTurn(snapshot, turn.turn), sameSteps);
+      return h(SummaryPanel, { steps, sessionId, history: true });
+    }
 
     /* ------------------------------------------------------------------ *
      * 插件注册
      * ------------------------------------------------------------------ */
     return {
-      inject: ['slots'],
+      inject: ['slots', 'uiConversation'],
 
       apply(ctx) {
         if (typeof ctx.slots?.inject !== 'function' || typeof ctx.slots?.register !== 'function') {
           console.warn('[@drifter-yh/dsh-think-summary] 缺少 slots 服务，插件不生效');
           return;
         }
+        if (LOCAL_DISABLED) return;
         ensureStyles();
 
-        try {
-          ctx.slots.inject('conversation.chat.node', () => ctx.slots.register({
-            name: 'conversation.chat.node',
-            key: 'assistant-step',
-            // 出厂占 priority 0，必须用更小的值才能遮蔽。
-            priority: -1,
-            inject: (sessionId) => ({ thinkSummarySessionId: sessionId }),
-          }, (slotProps) => (StepBoundary === undefined
-            ? h(AssistantStep, slotProps)
-            : h(StepBoundary, {
-              fallback: plainText(slotProps && slotProps.node && slotProps.node.data && slotProps.node.data.blocks,
-                slotProps && slotProps.groupPart),
-            }, h(AssistantStep, slotProps)))));
-        } catch (error) {
-          console.warn('[@drifter-yh/dsh-think-summary] 遮蔽 assistant-step 失败，出厂渲染保持不变：',
-            error && error.message ? error.message : String(error));
-        }
+        const inline = typeof createPortal === 'function' && typeof MutationObserver === 'function'
+          && typeof ctx.uiConversation?.events?.register === 'function';
+        if (inline) ctx.uiConversation.events.register(completionDefinition);
+        ctx.slots.inject('conversation.input.dock', () => ctx.slots.register({
+          name: 'conversation.input.dock', id: 'think-summary', order: 10,
+        }, inline ? InlineDock : ProgressDock));
+        if (inline) return;
+        ctx.slots.inject('conversation.chat.turnTail', () => ctx.slots.register({
+          name: 'conversation.chat.turnTail', id: 'think-summary', order: 10,
+        }, TurnTail));
       },
     };
   },
