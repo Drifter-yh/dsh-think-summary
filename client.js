@@ -202,16 +202,17 @@ window.__ModuleLoader__.load({
     }
 
     /** 建一次在途请求；同一个指纹的所有调用方共享它。 */
-    function createEntry(key, text, sessionId) {
+    function createEntry(pendingKey, key, text, sessionId, lookupOnly) {
       const controller = new AbortController();
       const entry = { refs: 0, controller, promise: null };
-      const url = new URL(`${ROUTE}/summarize`, document.baseURI).href;
+      const method = lookupOnly ? 'lookup' : 'summarize';
+      const url = new URL(`${ROUTE}/${method}`, document.baseURI).href;
       entry.promise = schedule(() => {
         if (controller.signal.aborted) return Promise.reject(abortError());
         return fetch(url, {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ text, sessionId }),
+          body: JSON.stringify(lookupOnly ? { text } : { text, sessionId }),
           signal: controller.signal,
         })
           .then((response) => (response.ok ? response.json() : Promise.reject(new Error(`HTTP ${response.status}`))))
@@ -221,14 +222,14 @@ window.__ModuleLoader__.load({
               const reason = payload && typeof payload.skipped === 'string' ? payload.skipped : 'empty';
               if (reason === 'empty') throw new Error('模型没有产出可用的要点');
               // 宿主已经明确「这段不做」：记下来，别让重新挂载反复打。
-              SUMMARY_SUPPRESSED.set(key, Date.now());
+              SUMMARY_SUPPRESSED.set(pendingKey, Date.now());
               return { bullets: null, skipped: reason };
             }
             SUMMARY_CACHE.set(key, bullets);
             return { bullets, cached: false };
           })
           .then((result) => {
-            consecutiveFailures = 0;
+            if (!lookupOnly) consecutiveFailures = 0;
             return result;
           }, (error) => {
             const message = error && typeof error.message === 'string' ? error.message : '';
@@ -238,40 +239,43 @@ window.__ModuleLoader__.load({
               || message === 'rate-limited'
               || message === 'cached-failure'
               || message === 'circuit-open';
-            if (!ignored) {
+            if (!lookupOnly && !ignored) {
               SUMMARY_FAILED.set(key, Date.now());
               consecutiveFailures += 1;
               if (consecutiveFailures >= 5) circuitOpenUntil = Date.now() + 60 * 1000;
             }
             throw error;
-          })
-          .finally(() => { SUMMARY_PENDING.delete(key); });
+          });
+      }).finally(() => {
+        if (SUMMARY_PENDING.get(pendingKey) === entry) SUMMARY_PENDING.delete(pendingKey);
       });
       return entry;
     }
 
-    function summarize(text, sessionId, signal) {
+    function summarize(text, sessionId, signal, lookupOnly) {
       const key = fingerprint(text);
       const cached = SUMMARY_CACHE.get(key);
       if (cached !== undefined) return Promise.resolve({ bullets: cached, cached: true });
 
-      const failedAt = SUMMARY_FAILED.get(key);
-      if (failedAt !== undefined && Date.now() - failedAt < FAILURE_TTL) {
-        return Promise.reject(new Error('cached-failure'));
+      if (!lookupOnly) {
+        const failedAt = SUMMARY_FAILED.get(key);
+        if (failedAt !== undefined && Date.now() - failedAt < FAILURE_TTL) {
+          return Promise.reject(new Error('cached-failure'));
+        }
+        if (Date.now() < circuitOpenUntil) return Promise.reject(new Error('circuit-open'));
       }
 
-      const suppressedAt = SUMMARY_SUPPRESSED.get(key);
+      const pendingKey = lookupOnly ? `lookup:${key}` : key;
+      const suppressedAt = SUMMARY_SUPPRESSED.get(pendingKey);
       if (suppressedAt !== undefined && Date.now() - suppressedAt < SUPPRESS_TTL) {
         return Promise.reject(new Error('suppressed'));
       }
 
-      if (Date.now() < circuitOpenUntil) return Promise.reject(new Error('circuit-open'));
-
-      let entry = SUMMARY_PENDING.get(key);
-      if (entry === undefined) {
-        if (!takeRateSlot()) return Promise.reject(new Error('rate-limited'));
-        entry = createEntry(key, text, sessionId);
-        SUMMARY_PENDING.set(key, entry);
+      let entry = SUMMARY_PENDING.get(pendingKey);
+      if (entry === undefined || entry.controller.signal.aborted) {
+        if (!lookupOnly && !takeRateSlot()) return Promise.reject(new Error('rate-limited'));
+        entry = createEntry(pendingKey, key, text, sessionId, lookupOnly);
+        SUMMARY_PENDING.set(pendingKey, entry);
       }
       entry.refs += 1;
       const detach = watchAbort(entry, signal);
@@ -339,21 +343,24 @@ window.__ModuleLoader__.load({
         if (LOCAL_DISABLED) return undefined;
         if (running) return undefined;
         if (text.trim().length < MIN_CHARS) return undefined;
-        if (typeof startedAt === 'number' && startedAt > 0 && Date.now() - startedAt > RECENT_MS) return undefined;
+        // 历史行只查宿主缓存，未命中也不会请求模型。
+        const lookupOnly = typeof startedAt === 'number' && startedAt > 0 && Date.now() - startedAt > RECENT_MS;
         let alive = true;
         let retry = null;
         const controller = new AbortController();
-        setState((current) => (current.status === 'ok' || current.status === 'paused'
-          ? current
-          : { status: 'loading', bullets: null }));
-        summarize(text, sessionId, controller.signal).then(
+        if (!lookupOnly) {
+          setState((current) => (current.status === 'ok' || current.status === 'paused'
+            ? current
+            : { status: 'loading', bullets: null }));
+        }
+        summarize(text, sessionId, controller.signal, lookupOnly).then(
           (result) => {
             if (!alive) return;
-            if (result.bullets === null) setState({ status: 'paused', bullets: null, reason: result.skipped });
-            else setState({ status: 'ok', bullets: result.bullets });
+            if (result.bullets !== null) setState({ status: 'ok', bullets: result.bullets });
+            else if (!lookupOnly) setState({ status: 'paused', bullets: null, reason: result.skipped });
           },
           (error) => {
-            if (!alive) return;
+            if (!alive || lookupOnly) return;
             const message = error && typeof error.message === 'string' ? error.message : '';
             // 限速是「暂时不做」，不是「做失败」：行内标为暂停，等下自动再试。
             if (message === 'rate-limited') {

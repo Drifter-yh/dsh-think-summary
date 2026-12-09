@@ -16,8 +16,8 @@
  *   - 服务用**运行时 inject** 获取，不写静态 `inject`：cordis 的静态 inject 是硬门禁，
  *     任一服务缺失会让整个插件静默不激活，排查成本极高。
  */
-import { createHash } from 'node:crypto';
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
+import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 
@@ -154,23 +154,21 @@ export function apply(ctx, config = {}) {
     } catch { /* 没有缓存文件或损坏：当作空缓存 */ }
   }
 
-  let saveTimer = null;
   function persist() {
-    if (typeof cacheFile !== 'string' || cacheFile === '') return undefined;
-    if (saveTimer !== null) return undefined;
-    saveTimer = setTimeout(() => {
-      saveTimer = null;
-      try {
-        // 只保留最近的 2000 条，避免文件无限增长
-        const entries = [...cache.entries()].slice(-2000);
-        mkdirSync(dirname(cacheFile), { recursive: true });
-        const temp = `${cacheFile}.tmp`;
-        writeFileSync(temp, JSON.stringify(Object.fromEntries(entries)), 'utf8');
-        renameSync(temp, cacheFile);
-      } catch { /* 落盘失败不影响本次摘要 */ }
-    }, 2000);
-    if (typeof saveTimer.unref === 'function') saveTimer.unref();
-    return undefined;
+    if (typeof cacheFile !== 'string' || cacheFile === '') return;
+    const temp = `${cacheFile}.${randomUUID()}.tmp`;
+    try {
+      // 只保留最近的 2000 条。先完成原子落盘，再把摘要返回给客户端。
+      const entries = [...cache.entries()].slice(-2000);
+      mkdirSync(dirname(cacheFile), { recursive: true });
+      writeFileSync(temp, JSON.stringify(Object.fromEntries(entries)), {
+        encoding: 'utf8', mode: 0o600, flag: 'wx', flush: true,
+      });
+      renameSync(temp, cacheFile);
+    } catch (error) {
+      try { unlinkSync(temp); } catch { /* 临时文件可能尚未创建 */ }
+      log(`cache write failed (${error?.code ?? 'unknown'})`);
+    }
   }
   /** @type {Map<string, Promise<string[]>>} 同一个指纹的并发去重 */
   const inflight = new Map();
@@ -202,11 +200,7 @@ export function apply(ctx, config = {}) {
       });
     }
 
-    return async function summarize(text, sessionId) {
-      const fingerprint = cacheKey(text);
-      const cached = cache.get(fingerprint);
-      if (cached !== undefined) return { bullets: cached, cached: true };
-
+    return async function summarize(fingerprint, text, sessionId) {
       const pending = inflight.get(fingerprint);
       if (pending !== undefined) return { bullets: await pending, cached: true };
 
@@ -316,23 +310,30 @@ export function apply(ctx, config = {}) {
           calls: [...calls.values()].reduce((a, b) => a + b, 0),
         };
       },
+      async lookup(args) {
+        const text = typeof args?.text === 'string' ? args.text : '';
+        const bullets = cache.get(cacheKey(clampText(text, cfg.maxInputChars)));
+        return bullets === undefined ? { skipped: 'cache-miss' } : { bullets, cached: true };
+      },
       async summarize(args) {
+        const text = typeof args?.text === 'string' ? args.text : '';
+        const clipped = clampText(text, cfg.maxInputChars);
+        const fingerprint = cacheKey(clipped);
+        const bullets = cache.get(fingerprint);
+        if (bullets !== undefined) return { bullets, cached: true, model: cfg.model };
         if (cfg.enabled === false) return { skipped: 'disabled' };
-        const text = typeof args.text === 'string' ? args.text : '';
-        const sessionId = typeof args.sessionId === 'string' ? args.sessionId : 'unknown';
+        const sessionId = typeof args?.sessionId === 'string' ? args.sessionId : 'unknown';
         if (text.trim().length < cfg.minChars) return { skipped: 'too-short' };
 
-        const used = calls.get(sessionId) ?? 0;
-        if (used >= cfg.maxCallsPerSession) return { skipped: 'budget' };
-        if (totalCalls >= cfg.maxCallsTotal) return { skipped: 'budget-total' };
-
-        const fingerprint = cacheKey(clampText(text, cfg.maxInputChars));
-        if (!cache.has(fingerprint)) {
+        if (!inflight.has(fingerprint)) {
+          const used = calls.get(sessionId) ?? 0;
+          if (used >= cfg.maxCallsPerSession) return { skipped: 'budget' };
+          if (totalCalls >= cfg.maxCallsTotal) return { skipped: 'budget-total' };
           calls.set(sessionId, used + 1);
           totalCalls += 1;
         }
 
-        const result = await summarize(clampText(text, cfg.maxInputChars), sessionId);
+        const result = await summarize(fingerprint, clipped, sessionId);
         return { bullets: result.bullets, cached: result.cached, model: cfg.model };
       },
     };
@@ -366,7 +367,9 @@ export function apply(ctx, config = {}) {
         const fn = Object.hasOwn(routes, method) ? routes[method] : null;
         if (fn === null) { send(404, { error: `unknown method: ${method}` }); return; }
 
-        if (method === 'summarize' && req.method !== 'POST') { send(405, { error: 'summarize requires POST' }); return; }
+        if ((method === 'summarize' || method === 'lookup') && req.method !== 'POST') {
+          send(405, { error: `${method} requires POST` }); return;
+        }
 
         let args = {};
         if (req.method === 'POST') {
