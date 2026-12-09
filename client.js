@@ -269,8 +269,10 @@ summary.ts-head{cursor:pointer}
 .ts-meta{font-size:12px;opacity:.8}
 .ts-lines{margin:0;padding-left:1.4em;color:var(--dsw-alias-label-primary,inherit)}
 .ts-preview{opacity:.72;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
-.ts-inline{min-width:0;margin-inline-start:.5em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+.ts-inline{min-width:0;margin-inline-start:.5em;overflow:hidden;pointer-events:none;
   color:var(--dsw-alias-label-primary,inherit);font-weight:400;text-align:start}
+.ts-inline-text{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ts-inline[data-marquee] .ts-inline-text{overflow:visible;text-overflow:clip}
 [data-variant=think][data-expanded] .ts-inline,button[data-turn-process][aria-expanded=true] .ts-inline{display:none}
 [data-variant=think]:not([data-expanded]):has(.ts-inline) [data-shimmer-decoration],
 [data-variant=think]:not([data-expanded]):has(.ts-inline) [data-shimmer-decoration]+span{display:none}
@@ -477,11 +479,53 @@ summary.ts-head{cursor:pointer}
       return { text, running, startedAt: data.time };
     }
 
+    function InlineMarquee({ text }) {
+      const ref = React.useRef(null);
+      React.useEffect(() => {
+        const viewport = ref.current;
+        // Keep the native disclosure as the pointer and click target of the portaled text.
+        const control = viewport?.closest('[data-disclosure-row][aria-expanded],button[data-turn-process][aria-expanded]');
+        const label = viewport?.firstElementChild;
+        if (control == null || typeof label?.animate !== 'function') return undefined;
+
+        const listeners = new AbortController();
+        let timer;
+        let animation;
+        const reset = () => {
+          clearTimeout(timer);
+          animation?.cancel();
+          animation = undefined;
+          delete viewport.dataset.marquee;
+        };
+        const start = (event) => {
+          if (event.pointerType === 'touch') return;
+          timer = setTimeout(() => {
+            const width = viewport.clientWidth;
+            const distance = label.scrollWidth - width;
+            if (width === 0 || distance <= 0) return;
+            viewport.dataset.marquee = '';
+            animation = label.animate(
+              [{ transform: 'translateX(0)' }, { transform: `translateX(-${distance}px)` }],
+              { duration: distance * 1000 / 48, fill: 'forwards' },
+            );
+          }, 300);
+        };
+        control.addEventListener('pointerenter', start, { signal: listeners.signal });
+        control.addEventListener('pointerleave', reset, { signal: listeners.signal });
+        control.addEventListener('click', reset, { signal: listeners.signal, capture: true });
+        return () => {
+          listeners.abort();
+          reset();
+        };
+      }, [text]);
+      return h('span', { ref, className: 'ts-inline', 'data-think-summary': 'inline' },
+        h('span', { className: 'ts-inline-text' }, text));
+    }
+
     function InlinePreview(props) {
       const state = useSummary(props);
       if (props.running || state.status !== 'ok' || state.text !== props.text) return null;
-      const text = state.bullets.join(' ');
-      return h('span', { className: 'ts-inline', 'data-think-summary': 'inline', title: text }, text);
+      return h(InlineMarquee, { text: state.bullets.join(' ') });
     }
 
     function InlineDock({ sessionId, useChat }) {

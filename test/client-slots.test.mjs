@@ -9,7 +9,7 @@ const TAIL = 'conversation.chat.turnTail';
 const finished = 'Compare the options and verify the chosen result. '.repeat(5);
 const streaming = 'Reasoning still being written. '.repeat(8);
 
-function loadClient(fetch, inlineRoot) {
+function loadClient(fetch, inlineRoot, { summary, viewport } = {}) {
   let definition;
   const slots = new Map();
   const definitions = [];
@@ -24,7 +24,7 @@ function loadClient(fetch, inlineRoot) {
     useRef: () => ({ current: { closest: () => inlineRoot } }),
     useState: (initial) => Array.isArray(initial)
       ? [targets ?? initial, (value) => { targets = typeof value === 'function' ? value(targets ?? initial) : value; }]
-      : [initial, (value) => states.push(value)],
+      : [initial?.status === 'idle' ? summary ?? initial : initial, (value) => states.push(value)],
     useEffect: (effect) => effects.push(effect),
   };
   const reactDom = inlineRoot === undefined ? {} : {
@@ -56,7 +56,12 @@ function loadClient(fetch, inlineRoot) {
     function render(element) {
       if (Array.isArray(element)) return element.map(render);
       if (typeof element?.type === 'function') return render(element.type(element.props));
-      if (typeof element?.type === 'string') return { ...element, children: element.children.map(render) };
+      if (typeof element?.type === 'string') {
+        if (viewport && element.props?.['data-think-summary'] === 'inline' && element.props.ref) {
+          element.props.ref.current = viewport;
+        }
+        return { ...element, children: element.children.map(render) };
+      }
       return element;
     }
     const view = render(slots.get(name)(props));
@@ -143,6 +148,62 @@ test('a completed reasoning block is summarized in the unopened native row befor
   }]);
   assert.ok(client.states.some((value) => value.status === 'ok' && value.bullets[0] === '已验证结果。'));
   inline.dispose();
+  observe.dispose();
+});
+
+test('scrolls only overflowing inline summaries after 300 ms and resets on leave or click', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const step = assistant(1, finished, 'settled');
+  const control = new EventTarget();
+  const root = { querySelectorAll: (selector) => selector.includes('assistant-step') ? [seat] : [] };
+  const seat = {
+    closest: () => root,
+    dataset: { chatNodeKey: step.key },
+    querySelectorAll: () => [{ querySelector: () => control }],
+  };
+  const cancel = t.mock.fn();
+  const label = { scrollWidth: 100, animate: t.mock.fn(() => ({ cancel })) };
+  const viewport = { clientWidth: 100, firstElementChild: label, closest: () => control, dataset: {} };
+  const client = loadClient(async () => ({ ok: true, json: async () => ({ bullets: ['Verified.'] }) }), root, {
+    summary: { status: 'ok', bullets: ['Verified.'], text: finished }, viewport,
+  });
+  const props = slotProps({ steps: [step] });
+  const observe = client.mount(DOCK, props);
+  const preview = client.mount(DOCK, props);
+  const enter = () => control.dispatchEvent(new Event('pointerenter'));
+  const leave = () => control.dispatchEvent(new Event('pointerleave'));
+
+  enter();
+  t.mock.timers.tick(300);
+  assert.equal(label.animate.mock.callCount(), 0, 'a label that fits remains still');
+  leave();
+
+  label.scrollWidth = 250;
+  enter();
+  t.mock.timers.tick(299);
+  assert.equal(label.animate.mock.callCount(), 0, 'waiting less than 300 ms keeps the ellipsis');
+  leave();
+  t.mock.timers.tick(1);
+  assert.equal(label.animate.mock.callCount(), 0, 'leaving early cancels the pending scroll');
+
+  enter();
+  t.mock.timers.tick(300);
+  assert.equal(label.animate.mock.callCount(), 1, 'hovering for 300 ms starts the scroll');
+  const [frames, options] = label.animate.mock.calls[0].arguments;
+  assert.equal(frames.at(-1).transform, 'translateX(-150px)');
+  assert.equal(options.fill, 'forwards', 'the trailing text stays visible while hovered');
+  leave();
+  assert.equal(cancel.mock.callCount(), 1);
+
+  enter();
+  t.mock.timers.tick(300);
+  assert.ok(control.dispatchEvent(new Event('click', { cancelable: true })));
+  assert.equal(cancel.mock.callCount(), 2, 'clicking resets the animation without canceling the click');
+
+  enter();
+  preview.dispose();
+  t.mock.timers.tick(300);
+  assert.equal(label.animate.mock.callCount(), 2, 'unmount cancels the pending scroll');
   observe.dispose();
 });
 
