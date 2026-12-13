@@ -46,6 +46,7 @@ function createApp({ config = {}, llm, seedCache } = {}) {
   return {
     handler: routes[0].handler,
     calls,
+    cachePath,
     cleanup: () => rmSync(dir, { recursive: true, force: true }),
   };
 }
@@ -127,6 +128,60 @@ test('identical reasoning is served from cache without a second call', async () 
     assert.equal(first.json.cached, false);
     assert.equal(second.json.cached, true);
     assert.equal(app.calls.llm, 1);
+  } finally {
+    app.cleanup();
+  }
+});
+
+test('a summary is available on disk as soon as the response succeeds', async () => {
+  const first = createApp();
+  const body = { text: 'restart-fixture '.repeat(40) };
+  try {
+    const generated = await request(first.handler, { body });
+    assert.equal(generated.json.cached, false);
+    const restarted = createApp({ config: { cacheFile: first.cachePath } });
+    try {
+      const restored = await request(restarted.handler, { body });
+      assert.deepEqual(restored.json.bullets, generated.json.bullets);
+      assert.equal(restored.json.cached, true);
+      assert.equal(restarted.calls.llm, 0);
+    } finally {
+      restarted.cleanup();
+    }
+  } finally {
+    first.cleanup();
+  }
+});
+
+test('lookup returns only cached data and never starts a model on a miss', async () => {
+  const text = 'cached-synthetic-text '.repeat(12);
+  const key = createHash('sha1').update('progress-v2\n').update(text).digest('hex');
+  const app = createApp({ seedCache: { [key]: ['既有摘要。'] } });
+  const path = '/dsh-think-summary/lookup';
+  try {
+    const hit = await request(app.handler, { path, body: { text } });
+    assert.equal(hit.status, 200);
+    assert.deepEqual(hit.json.bullets, ['既有摘要。']);
+    assert.equal(hit.json.cached, true);
+    const miss = await request(app.handler, { path, body: { text: text + 'changed' } });
+    assert.equal(miss.status, 200);
+    assert.deepEqual(miss.json, { skipped: 'cache-miss' });
+    assert.equal(app.calls.llm, 0);
+  } finally {
+    app.cleanup();
+  }
+});
+
+test('generation budgets cannot hide a cached summary', async () => {
+  const text = 'budget-fixture '.repeat(12);
+  const key = createHash('sha1').update('progress-v2\n').update(text).digest('hex');
+  const app = createApp({ config: { maxCallsPerSession: 0 }, seedCache: { [key]: ['仍可读取。'] } });
+  try {
+    const hit = await request(app.handler, { body: { text } });
+    assert.deepEqual(hit.json.bullets, ['仍可读取。']);
+    const miss = await request(app.handler, { body: { text: text + 'changed' } });
+    assert.deepEqual(miss.json, { skipped: 'budget' });
+    assert.equal(app.calls.llm, 0);
   } finally {
     app.cleanup();
   }
