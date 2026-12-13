@@ -302,6 +302,7 @@ window.__ModuleLoader__.load({
 .ts-pending{opacity:.6;font-style:italic}
 .ts-error{opacity:.5;font-size:12px}
 .ts-raw{max-height:360px;overflow:auto;overscroll-behavior:contain}
+.ts-stopped{display:inline-block;margin-left:6px;font-size:12px;opacity:.55}
 .ts-hidden{display:none}
 `;
 
@@ -438,21 +439,45 @@ window.__ModuleLoader__.load({
       return ref;
     }
 
+    /**
+     * DSH 0.3 hidable reasoning wrapper: the node slot injects `useGroupAction`, the
+     * stable hook that registers this row with the enclosing Turn-process disclosure.
+     */
     function ProcessReasoning(props) {
+      const { hidden, reveal, useGroupAction, children } = props;
+      const ref = useGroupAction(hidden, typeof reveal === 'function' ? reveal : () => {});
+      return h('div', { ref, 'data-turn-process-inline': hidden || undefined }, children);
+    }
+
+    /** Pre-0.3 wrapper kept only as a defensive fallback. */
+    function LegacyProcessReasoning(props) {
       const { hidden, reveal, children } = props;
       const ref = useSearchableHidden(hidden, reveal);
       return h('div', { ref, 'data-turn-process-inline': hidden || undefined }, children);
+    }
+
+    /** Localized "stopped" marker; falls back to Chinese/English when `t` is absent. */
+    function stoppedLabel(t) {
+      try {
+        const text = typeof t === 'function' ? t('message.stopped') : '';
+        if (typeof text === 'string' && text !== '' && text !== 'message.stopped') return text;
+      } catch { /* locale miss falls through */ }
+      return typeof navigator !== 'undefined' && /^zh/i.test(navigator.language || '') ? '已停止' : 'Stopped';
     }
 
     /* ------------------------------------------------------------------ *
      * assistant-step 渲染器
      * ------------------------------------------------------------------ */
     function AssistantStep(props) {
-      const { node, groupPart, renderMessageImages, turnProcess, t } = props;
+      const {
+        node, groupPart, renderMessageImages, renderSlot, loadImage, useGroupAction, turnProcess, t,
+      } = props;
       const sessionId = props.thinkSummarySessionId;
       const data = (node && node.data) || {};
       const blocks = Array.isArray(data.blocks) ? data.blocks : [];
       const running = data.status === 'running';
+      const interrupted = data.status === 'interrupted';
+      const Hidable = typeof useGroupAction === 'function' ? ProcessReasoning : LegacyProcessReasoning;
 
       const reasoningHidden = turnProcess !== undefined && turnProcess !== null && turnProcess.foldable === true
         && turnProcess.spec !== undefined && turnProcess.spec !== null
@@ -488,7 +513,7 @@ window.__ModuleLoader__.load({
             next.kind === 'text'
             || (next.kind === 'reasoning' && visibleReasoningText(next.text) !== null)
           ));
-          out.push(h(ProcessReasoning, { key: i, hidden: reasoningHidden, reveal },
+          out.push(h(Hidable, { key: i, hidden: reasoningHidden, reveal, useGroupAction },
             h(SummaryRow, {
               text,
               running: running && isTail,
@@ -499,7 +524,7 @@ window.__ModuleLoader__.load({
           continue;
         }
 
-        if (block.kind === 'image' && typeof renderMessageImages === 'function') {
+        if (block.kind === 'image' && (typeof renderSlot === 'function' || typeof renderMessageImages === 'function')) {
           const start = i;
           const group = [block];
           while (i + 1 < blocks.length && blocks[i + 1] && blocks[i + 1].kind === 'image') {
@@ -507,8 +532,10 @@ window.__ModuleLoader__.load({
             i += 1;
           }
           try {
-            out.push(h(React.Fragment, { key: start },
-              renderMessageImages({ images: group.map((item) => ({ attachment: item.attachment })), align: 'start' })));
+            const images = group.map((item) => ({ attachment: item.attachment }));
+            out.push(h(React.Fragment, { key: start }, typeof renderSlot === 'function'
+              ? renderSlot('conversation.chat.message.images', { images, align: 'start', loadImage })
+              : renderMessageImages({ images, align: 'start' })));
           } catch { /* 图片渲染失败不影响文字 */ }
           continue;
         }
@@ -517,6 +544,9 @@ window.__ModuleLoader__.load({
         // 未知块：宁可少渲染，也不让整条消息崩掉。
       }
 
+      if (interrupted) {
+        out.push(h('span', { key: 'stopped', className: 'ts-stopped' }, stoppedLabel(t)));
+      }
       if (out.length === 0) return null;
       return h(React.Fragment, null, out);
     }

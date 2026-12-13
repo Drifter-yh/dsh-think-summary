@@ -1,6 +1,6 @@
 {
   "name": "@drifter-yh/dsh-think-summary",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Codex-style thinking summaries for DeepSeek Harness: condense each reasoning step into 1-3 bullet points inline, keep the full chain one click away.",
   "author": "DeepSeek Harness community contributors",
   "license": "MIT",
@@ -47,7 +47,7 @@
     "codex"
   ],
   "engines": {
-    "dsh": ">=0.2.2-rc.1 <0.2.3-0"
+    "dsh": "^0.3.0-rc.1"
   },
   "dsh": {
     "bundle": {
@@ -64,7 +64,7 @@
       ]
     },
     "compatibility": {
-      "dsh": ">=0.2.2-rc.1 <0.2.3-0",
+      "dsh": "^0.3.0-rc.1",
       "profiles": [
         "web",
         "desktop"

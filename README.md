@@ -4,7 +4,7 @@
 
 [![npm](https://img.shields.io/npm/v/@drifter-yh/dsh-think-summary)](https://www.npmjs.com/package/@drifter-yh/dsh-think-summary)
 [![license](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![dsh](https://img.shields.io/badge/dsh-0.2.2--rc.1-4D6BFE)](https://github.com/deepseek-ai/deepseek-harness)
+[![dsh](https://img.shields.io/badge/dsh-0.3.0--rc.1-4D6BFE)](https://github.com/deepseek-ai/deepseek-harness)
 
 A [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) plugin that turns each
 reasoning step into **one or two plain sentences**, so a 30-minute long-horizon run stays
@@ -138,7 +138,10 @@ out no longer re-hits the endpoint.
 
 ## Compatibility
 
-- Harness `>=0.2.2-rc.1 <0.2.3-0`; verified on `0.2.2-rc.1` using the desktop profile (the same web client Harness serves).
+- Harness `^0.3.0-rc.1`; verified on `0.3.0-rc.1` using the desktop profile (the same web client Harness serves).
+- 0.2.x is no longer supported. The renderer follows the 0.3 Chat Node contract: it reads the
+  slot-owned `useGroupAction` hook for Turn-process folding, renders image groups through
+  `conversation.chat.message.images` when the slot supplies it, and marks interrupted steps.
 - The plugin shadows the shipped `assistant-step` renderer. A Harness release that
   changes the node contract can break rendering; the renderer is wrapped in an error
   boundary that falls back to plain text.

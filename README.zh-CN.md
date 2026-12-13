@@ -4,7 +4,7 @@
 
 [![npm](https://img.shields.io/npm/v/@drifter-yh/dsh-think-summary)](https://www.npmjs.com/package/@drifter-yh/dsh-think-summary)
 [![license](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![dsh](https://img.shields.io/badge/dsh-0.2.2--rc.1-4D6BFE)](https://github.com/deepseek-ai/deepseek-harness)
+[![dsh](https://img.shields.io/badge/dsh-0.3.0--rc.1-4D6BFE)](https://github.com/deepseek-ai/deepseek-harness)
 
 给 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 用的插件：把每一步的
 思考原文压成 **1–2 句中文进度**，30 分钟的长任务也能一眼扫完；想看原文，点开还是完整思维链。
@@ -123,7 +123,9 @@ dsh plugin --profile <你的 profile> add @drifter-yh/dsh-think-summary
 
 ## 兼容性
 
-- Harness `>=0.2.2-rc.1 <0.2.3-0`，已在 `0.2.2-rc.1` 的 desktop profile 实测（它跑的就是同一套 Web 客户端）。
+- Harness `^0.3.0-rc.1`，已在 `0.3.0-rc.1` 的 desktop profile 实测（它跑的就是同一套 Web 客户端）。
+- 不再支持 0.2.x。渲染器已对齐 0.3 的 Chat Node 契约：从槽位拿 `useGroupAction` 参与整轮折叠，
+  步骤里的图片在槽位提供 `conversation.chat.message.images` 时渲染，并标出被中断的步骤。
 - 插件遮蔽了出厂的 `assistant-step` 渲染器。Harness 改动节点契约可能导致渲染异常；
   渲染器外层有错误边界，最坏退回纯文本。
 
